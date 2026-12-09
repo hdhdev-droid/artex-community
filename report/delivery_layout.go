@@ -25,11 +25,17 @@ func (d deliveryDoc) render(snapshot DeliverySnapshot, published time.Time) {
 		d.WriteString(deliveryLogoMarkup(snapshot.Logo))
 	}
 	d.paragraph("Title", snapshot.Title)
+	publicationDate := ""
+	if published.IsZero() {
+		d.paragraph("Normal", d.tr("발행 전 초안", "Draft preview"))
+	} else {
+		publicationDate = published.In(time.FixedZone("KST", 9*60*60)).Format("2006-01-02")
+	}
 	cover := [][2]string{
 		{d.tr("프로젝트", "Project"), snapshot.Project},
 		{d.tr("발행 기관", "Issued by"), snapshot.Issuer},
 		{d.tr("작성자", "Author"), snapshot.Author},
-		{d.tr("발행일 (KST)", "Published (KST)"), published.In(time.FixedZone("KST", 9*60*60)).Format("2006-01-02")},
+		{d.tr("발행일 (KST)", "Published (KST)"), publicationDate},
 	}
 	for _, row := range cover {
 		if row[1] != "" {

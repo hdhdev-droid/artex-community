@@ -41,14 +41,16 @@ type DeliveryDefense struct {
 }
 
 type DeliveryFinding struct {
-	ID              string             `json:"id"`
-	Status          string             `json:"status"`
-	Severity        string             `json:"severity"`
-	EvidenceVersion string             `json:"evidence_version"`
-	ReviewRevision  string             `json:"review_revision"`
-	Review          DeliveryReview     `json:"review"`
-	Evidence        []DeliveryEvidence `json:"evidence"`
-	Defense         []DeliveryDefense  `json:"defense"`
+	ID                  string             `json:"id"`
+	Status              string             `json:"status"`
+	Severity            string             `json:"severity"`
+	EvidenceVersion     string             `json:"evidence_version"`
+	ReviewRevision      string             `json:"review_revision"`
+	AttributionRevision string             `json:"attribution_revision,omitempty"`
+	IncludeNote         bool               `json:"include_note,omitempty"`
+	Review              DeliveryReview     `json:"review"`
+	Evidence            []DeliveryEvidence `json:"evidence"`
+	Defense             []DeliveryDefense  `json:"defense"`
 }
 
 type DeliveryCitation struct {

@@ -1516,6 +1516,13 @@ CREATE TABLE IF NOT EXISTS delivery_members (
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS idx_delivery_members_project ON delivery_members(project_id);
+ALTER TABLE delivery_members ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ;
+CREATE TABLE IF NOT EXISTS delivery_attributions (
+    project_id UUID NOT NULL REFERENCES delivery_projects(id) ON DELETE CASCADE,
+    finding_id BIGINT NOT NULL REFERENCES findings(id) ON DELETE CASCADE,
+    asset_id BIGINT NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+    PRIMARY KEY (project_id, finding_id)
+);
 CREATE TABLE IF NOT EXISTS delivery_triage (
     project_id UUID NOT NULL REFERENCES delivery_projects(id) ON DELETE CASCADE,
     finding_id BIGINT NOT NULL REFERENCES findings(id) ON DELETE CASCADE,
@@ -1554,6 +1561,13 @@ CREATE TABLE IF NOT EXISTS delivery_reports (
            (published_at IS NOT NULL AND published_by IS NOT NULL AND docx IS NOT NULL))
 );
 CREATE INDEX IF NOT EXISTS idx_delivery_reports_project ON delivery_reports(project_id, created_at DESC);
+ALTER TABLE delivery_reports ADD COLUMN IF NOT EXISTS revision BIGINT NOT NULL DEFAULT 1;
+ALTER TABLE delivery_reports ADD COLUMN IF NOT EXISTS withdrawn_at TIMESTAMPTZ;
+ALTER TABLE delivery_reports ADD COLUMN IF NOT EXISTS withdrawn_by TEXT;
+ALTER TABLE delivery_reports ADD COLUMN IF NOT EXISTS withdrawal_reason TEXT;
+ALTER TABLE delivery_reports ADD COLUMN IF NOT EXISTS replaces_id UUID REFERENCES delivery_reports(id) ON DELETE SET NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_delivery_reports_published_replacement
+ON delivery_reports(replaces_id) WHERE published_at IS NOT NULL AND replaces_id IS NOT NULL;
 CREATE TABLE IF NOT EXISTS delivery_audit (
     id BIGSERIAL PRIMARY KEY,
     project_id UUID NOT NULL REFERENCES delivery_projects(id) ON DELETE CASCADE,

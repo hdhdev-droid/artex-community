@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"sort"
 	"strconv"
 	"time"
 
@@ -27,6 +28,8 @@ type deliveryDraftInput struct {
 	Language        string                     `json:"language"`
 	Template        string                     `json:"template"`
 	TemplateVersion int                        `json:"template_version"`
+	Revision        int64                      `json:"revision"`
+	ReplacesID      string                     `json:"replaces_id"`
 	Findings        []deliveryFindingSelection `json:"findings"`
 	Citations       []struct {
 		ID      string `json:"id"`
@@ -34,12 +37,14 @@ type deliveryDraftInput struct {
 	} `json:"citations"`
 }
 
-func deliveryDraft(w http.ResponseWriter, r *http.Request, pg *db.DB, a deliveryActor) {
+func deliveryDraft(w http.ResponseWriter, r *http.Request, pg *db.DB, a deliveryActor, id string) {
 	var input deliveryDraftInput
 	if !deliveryDecode(w, r, &input) || !deliveryPublicText(&input.Title, 160, true) ||
 		!deliveryPublicText(&input.Summary, 6000, true) || len(input.Findings) == 0 ||
 		len(input.Findings) > 50 || len(input.Citations) > 30 ||
-		(input.Template == "") != (input.TemplateVersion == 0) || input.TemplateVersion < 0 || input.TemplateVersion > 2147483647 {
+		(input.Template == "") != (input.TemplateVersion == 0) || input.TemplateVersion < 0 || input.TemplateVersion > 2147483647 ||
+		(id != "" && (!deliveryUUID(id) || input.Revision < 1)) || (id == "" && input.Revision != 0) ||
+		(input.ReplacesID != "" && (!deliveryUUID(input.ReplacesID) || input.ReplacesID == id)) {
 		deliveryBadInput(w, "title, summary and 1–50 findings are required")
 		return
 	}
@@ -47,9 +52,39 @@ func deliveryDraft(w http.ResponseWriter, r *http.Request, pg *db.DB, a delivery
 		deliveryBadInput(w, "unsupported report language")
 		return
 	}
-	id := uuid.NewString()
+	create := id == ""
+	action, status := "report.updated", http.StatusOK
+	if create {
+		id = uuid.NewString()
+		action, status = "report.drafted", http.StatusCreated
+	}
 	ctx := r.Context()
-	err := deliveryTx(ctx, pg, a, "report.drafted", id, func(tx *sql.Tx) error {
+	err := deliveryTx(ctx, pg, a, action, id, func(tx *sql.Tx) error {
+		if !create {
+			var revision int64
+			var original string
+			err := tx.QueryRowContext(ctx, `SELECT revision,COALESCE(replaces_id::text,'')
+FROM delivery_reports WHERE project_id=$1 AND id=$2 AND published_at IS NULL FOR UPDATE`, a.Project, id).Scan(&revision, &original)
+			if err != nil {
+				return err
+			}
+			if revision != input.Revision || original != input.ReplacesID {
+				return errDeliveryConflict
+			}
+		}
+		if input.ReplacesID != "" {
+			var original string
+			err := tx.QueryRowContext(ctx, `SELECT old.id::text FROM delivery_reports old
+WHERE old.project_id=$1 AND old.id=$2 AND old.published_at IS NOT NULL
+AND NOT EXISTS (SELECT 1 FROM delivery_reports newer WHERE newer.replaces_id=old.id AND newer.published_at IS NOT NULL)`,
+				a.Project, input.ReplacesID).Scan(&original)
+			if errors.Is(err, sql.ErrNoRows) {
+				return errDeliveryConflict
+			}
+			if err != nil {
+				return err
+			}
+		}
 		snapshot, err := buildDeliverySnapshot(ctx, tx, a.Project, input)
 		if err != nil {
 			return err
@@ -58,15 +93,20 @@ func deliveryDraft(w http.ResponseWriter, r *http.Request, pg *db.DB, a delivery
 		if err != nil {
 			return err
 		}
-		_, err = tx.ExecContext(ctx, `INSERT INTO delivery_reports(id,project_id,snapshot,created_by) VALUES($1,$2,$3::jsonb,$4)`,
-			id, a.Project, string(body), a.label())
+		if create {
+			_, err = tx.ExecContext(ctx, `INSERT INTO delivery_reports(id,project_id,snapshot,created_by,replaces_id)
+VALUES($1,$2,$3::jsonb,$4,NULLIF($5,'')::uuid)`, id, a.Project, string(body), a.label(), input.ReplacesID)
+		} else {
+			_, err = tx.ExecContext(ctx, `UPDATE delivery_reports SET snapshot=$3::jsonb,revision=revision+1
+WHERE project_id=$1 AND id=$2`, a.Project, id, string(body))
+		}
 		return err
 	})
 	if err != nil {
 		deliveryError(w, err)
 		return
 	}
-	writeJSON(w, 201, map[string]string{"id": id})
+	writeJSON(w, status, map[string]string{"id": id})
 }
 
 func buildDeliverySnapshot(ctx context.Context, tx *sql.Tx, project string, input deliveryDraftInput) (report.DeliverySnapshot, error) {
@@ -126,10 +166,11 @@ func loadDeliveryFinding(ctx context.Context, tx *sql.Tx, project string, select
 	if !ok || len(selection.Evidence) > 20 {
 		return finding, errDeliveryInvalid
 	}
-	var details, evidence []byte
-	err := tx.QueryRowContext(ctx, `SELECT `+deliveryStatus+`,`+deliverySeverity+`,f.evidence_version::text,`+deliveryReviewRevision+`,`+deliveryReviewJSON+`,`+deliveryEvidenceJSON+
+	var details, evidence, defense []byte
+	err := tx.QueryRowContext(ctx, `SELECT `+deliveryStatus+`,`+deliverySeverity+`,f.evidence_version::text,`+
+		deliveryReviewRevision+`,`+deliveryAttributionRevision+`,`+deliveryReviewJSON+`,`+deliveryEvidenceJSON+`,`+db.DeliveryDefenseObservationsSQL+
 		deliveryFindingScope+` AND f.id=$2 FOR SHARE OF f`, project, id).
-		Scan(&finding.Status, &finding.Severity, &finding.EvidenceVersion, &finding.ReviewRevision, &details, &evidence)
+		Scan(&finding.Status, &finding.Severity, &finding.EvidenceVersion, &finding.ReviewRevision, &finding.AttributionRevision, &details, &evidence, &defense)
 	if err != nil {
 		return finding, err
 	}
@@ -139,7 +180,8 @@ func loadDeliveryFinding(ctx context.Context, tx *sql.Tx, project string, select
 	if finding.Review.Title == "" {
 		return finding, errDeliveryInvalid
 	}
-	if !selection.IncludeNote {
+	finding.IncludeNote = selection.IncludeNote
+	if !finding.IncludeNote {
 		finding.Review.EvidenceNote = ""
 	}
 	var available []report.DeliveryEvidence
@@ -168,35 +210,20 @@ func loadDeliveryFinding(ctx context.Context, tx *sql.Tx, project string, select
 	if len(finding.Evidence) != len(selected) {
 		return finding, errDeliveryConflict
 	}
-	rows, err := tx.QueryContext(ctx, `
-SELECT id::text,source,detection,prevention,to_char(observed AT TIME ZONE 'Asia/Seoul','YYYY-MM-DD HH24:MI')||' KST'
-FROM (
-    (SELECT id,'manual' source,detection,prevention,observed_at observed
-     FROM finding_defense_validations WHERE finding_id=$1 ORDER BY observed_at DESC,id DESC LIMIT 2)
-    UNION ALL
-    (SELECT id,'assessed' source,detection,prevention,created_at observed
-     FROM finding_defense_assessments WHERE finding_id=$1 ORDER BY created_at DESC,id DESC LIMIT 2)
-) related ORDER BY observed,source`, id)
-	if err != nil {
-		return finding, err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var observation report.DeliveryDefense
-		if err := rows.Scan(&observation.ID, &observation.Source, &observation.Detection, &observation.Prevention, &observation.Date); err != nil {
-			return finding, err
-		}
-		finding.Defense = append(finding.Defense, observation)
-	}
-	return finding, rows.Err()
+	return finding, json.Unmarshal(defense, &finding.Defense)
 }
 
-func deliveryReadReports(w http.ResponseWriter, r *http.Request, pg *db.DB, a deliveryActor, id string) {
-	// Compare release snapshots to current metadata for internal reviewers only.
-	const changed = `NOT EXISTS (SELECT 1` + deliveryFindingScope + `
+// entry is a finding from the immutable report snapshot. This comparison also
+// rejects a draft whose source is no longer eligible for customer delivery.
+const deliveryFindingChangedSQL = `NOT EXISTS (SELECT 1` + deliveryFindingScope + `
 AND f.id::text=entry->>'id' AND ` + deliveryReviewRevision + `=entry->>'review_revision'
 AND f.evidence_version::text=entry->>'evidence_version'
-AND `+deliveryStatus+`=entry->>'status' AND `+deliverySeverity+`=entry->>'severity')`
+AND ` + deliveryStatus + `=entry->>'status' AND ` + deliverySeverity + `=entry->>'severity'
+AND ` + deliveryAttributionRevision + `=entry->>'attribution_revision'
+AND ` + db.DeliveryDefenseObservationsSQL + `=COALESCE(entry->'defense','[]'::jsonb))`
+
+func deliveryReadReports(w http.ResponseWriter, r *http.Request, pg *db.DB, a deliveryActor, id string) {
+	const successor = `(SELECT newer.id::text FROM delivery_reports newer WHERE newer.project_id=r.project_id AND newer.replaces_id=r.id AND newer.published_at IS NOT NULL)`
 	if id == "" {
 		var offset int64
 		if raw := r.URL.Query().Get("page"); raw != "" {
@@ -211,10 +238,13 @@ AND `+deliveryStatus+`=entry->>'status' AND `+deliverySeverity+`=entry->>'severi
 'created_at',r.created_at,'published_at',r.published_at,
 'created_by',CASE WHEN $2 THEN NULL ELSE r.created_by END,
 'published_by',CASE WHEN $2 THEN NULL ELSE r.published_by END,
-'stale',CASE WHEN $2 THEN false ELSE EXISTS (
-    SELECT 1 FROM jsonb_array_elements(r.snapshot->'findings') entry WHERE `+changed+`) END)
+'withdrawn_at',r.withdrawn_at,
+'replaced_by',CASE WHEN $2 THEN NULL ELSE `+successor+` END,
+'stale',CASE WHEN $2 OR r.published_at IS NOT NULL THEN false ELSE EXISTS (
+    SELECT 1 FROM jsonb_array_elements(r.snapshot->'findings') entry WHERE `+deliveryFindingChangedSQL+`) END)
 FROM delivery_reports r WHERE r.project_id=$1
-AND (NOT $2 OR r.published_at IS NOT NULL) ORDER BY r.created_at DESC,r.id LIMIT 50 OFFSET $3`, a.Project, a.Role == "customer", offset)
+AND (NOT $2 OR (r.published_at IS NOT NULL AND r.withdrawn_at IS NULL))
+ORDER BY r.created_at DESC,r.id LIMIT 50 OFFSET $3`, a.Project, a.Role == "customer", offset)
 		return
 	}
 	if !deliveryUUID(id) {
@@ -222,8 +252,15 @@ AND (NOT $2 OR r.published_at IS NOT NULL) ORDER BY r.created_at DESC,r.id LIMIT
 		return
 	}
 	var result json.RawMessage
-	err := pg.QueryRowContext(r.Context(), `SELECT jsonb_build_object('snapshot',snapshot,'published_at',published_at)
-FROM delivery_reports WHERE project_id=$1 AND id=$2 AND ($3 OR published_at IS NOT NULL)`, a.Project, id, a.Role != "customer").
+	err := pg.QueryRowContext(r.Context(), `SELECT jsonb_build_object(
+'snapshot',CASE WHEN $3 THEN snapshot ELSE jsonb_set(snapshot,'{findings}',COALESCE((
+    SELECT jsonb_agg(finding-'attribution_revision'-'review_revision'-'evidence_version'-'include_note' ORDER BY ordinal)
+    FROM jsonb_array_elements(snapshot->'findings') WITH ORDINALITY AS delivery_items(finding,ordinal)),'[]'::jsonb)) END,
+'published_at',published_at,'withdrawn_at',withdrawn_at,
+'withdrawal_reason',CASE WHEN $3 THEN withdrawal_reason END,
+'revision',CASE WHEN $3 THEN revision END,'replaces_id',CASE WHEN $3 THEN replaces_id::text END,
+'replaced_by',CASE WHEN $3 THEN `+successor+` END)
+FROM delivery_reports r WHERE project_id=$1 AND id=$2 AND ($3 OR (published_at IS NOT NULL AND withdrawn_at IS NULL))`, a.Project, id, a.Role != "customer").
 		Scan(&result)
 	if err != nil {
 		deliveryError(w, err)
@@ -239,41 +276,71 @@ func deliveryPublish(w http.ResponseWriter, r *http.Request, pg *db.DB, a delive
 	}
 	var approval struct {
 		Reviewed bool `json:"reviewed"`
+		Revision int64 `json:"revision"`
 	}
-	if !deliveryDecode(w, r, &approval) || !approval.Reviewed {
+	if !deliveryDecode(w, r, &approval) || !approval.Reviewed || approval.Revision < 0 {
 		deliveryBadInput(w, "publication requires preview approval")
 		return
 	}
 	ctx := r.Context()
 	err := deliveryTx(ctx, pg, a, "report.published", id, func(tx *sql.Tx) error {
 		var body []byte
-		err := tx.QueryRowContext(ctx, `SELECT snapshot FROM delivery_reports WHERE project_id=$1 AND id=$2 AND published_at IS NULL FOR UPDATE`,
-			a.Project, id).Scan(&body)
+		var revision int64
+		var replaces sql.NullString
+		err := tx.QueryRowContext(ctx, `SELECT snapshot,revision,replaces_id::text
+FROM delivery_reports WHERE project_id=$1 AND id=$2 AND published_at IS NULL FOR UPDATE`, a.Project, id).Scan(&body, &revision, &replaces)
 		if err != nil {
 			return err
+		}
+		if approval.Revision != revision && (approval.Revision != 0 || revision != 1) {
+			return errDeliveryConflict
 		}
 		var snapshot report.DeliverySnapshot
 		if err := json.Unmarshal(body, &snapshot); err != nil {
 			return err
 		}
+		ids := make([]string, 0, len(snapshot.Findings))
 		for _, finding := range snapshot.Findings {
-			var evidence, status, severity, revision string
-			err := tx.QueryRowContext(ctx, `SELECT f.evidence_version::text,`+deliveryStatus+`,`+deliverySeverity+`,`+deliveryReviewRevision+
-				deliveryFindingScope+` AND f.id=$2 FOR SHARE OF f`, a.Project, finding.ID).Scan(&evidence, &status, &severity, &revision)
+			ids = append(ids, finding.ID)
+		}
+		sort.Strings(ids)
+		for _, findingID := range ids {
+			var locked string
+			err := tx.QueryRowContext(ctx, `SELECT f.id::text`+deliveryTaskFindingScope+` AND f.id=$2 FOR SHARE OF f`,
+				a.Project, findingID).Scan(&locked)
 			if errors.Is(err, sql.ErrNoRows) {
 				return errDeliveryConflict
 			}
 			if err != nil {
 				return err
 			}
-			if evidence != finding.EvidenceVersion || status != finding.Status || severity != finding.Severity || revision != finding.ReviewRevision {
-				return errDeliveryConflict
-			}
+		}
+		var changed bool
+		err = tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM jsonb_array_elements($2::jsonb->'findings') entry
+WHERE `+deliveryFindingChangedSQL+`)`, a.Project, string(body)).Scan(&changed)
+		if err != nil {
+			return err
+		}
+		if changed {
+			return errDeliveryConflict
 		}
 		published := time.Now().UTC()
 		file, err := report.DeliveryDOCX(snapshot, published)
 		if err != nil {
 			return err
+		}
+		if replaces.Valid {
+			result, err := tx.ExecContext(ctx, `UPDATE delivery_reports original
+SET withdrawn_at=COALESCE(original.withdrawn_at,$3),withdrawn_by=COALESCE(original.withdrawn_by,$4)
+WHERE original.project_id=$1 AND original.id=$2 AND original.published_at IS NOT NULL
+AND NOT EXISTS (SELECT 1 FROM delivery_reports newer WHERE newer.replaces_id=original.id AND newer.published_at IS NOT NULL)`,
+				a.Project, replaces.String, published, a.label())
+			if err := deliveryChanged(result, err); err != nil {
+				return err
+			}
+			if err := deliveryAudit(ctx, tx, a, "report.superseded", replaces.String); err != nil {
+				return err
+			}
 		}
 		_, err = tx.ExecContext(ctx, `UPDATE delivery_reports SET docx=$3,published_at=$4,published_by=$5 WHERE project_id=$1 AND id=$2`,
 			a.Project, id, file, published, a.label())
@@ -290,15 +357,70 @@ func deliveryDownload(w http.ResponseWriter, r *http.Request, pg *db.DB, a deliv
 	ctx := r.Context()
 	var file []byte
 	err := deliveryTx(ctx, pg, a, "report.downloaded", id, func(tx *sql.Tx) error {
-		return tx.QueryRowContext(ctx, `SELECT docx FROM delivery_reports WHERE project_id=$1 AND id=$2 AND published_at IS NOT NULL`,
-			a.Project, id).Scan(&file)
+		return tx.QueryRowContext(ctx, `SELECT docx FROM delivery_reports
+WHERE project_id=$1 AND id=$2 AND published_at IS NOT NULL AND ($3 OR withdrawn_at IS NULL)`,
+			a.Project, id, a.Role != "customer").Scan(&file)
 	})
 	if err != nil {
 		deliveryError(w, err)
 		return
 	}
+	writeDeliveryDOCX(w, "artex-report-"+id, file)
+}
+
+func deliveryPreview(w http.ResponseWriter, r *http.Request, pg *db.DB, a deliveryActor, id string) {
+	if !deliveryUUID(id) {
+		deliveryBadInput(w, "invalid report ID")
+		return
+	}
+	var revision int64
+	if value := r.URL.Query().Get("revision"); value != "" {
+		var valid bool
+		revision, valid = deliveryNumericID(value)
+		if !valid {
+			deliveryBadInput(w, "invalid report revision")
+			return
+		}
+	}
+	var raw []byte
+	if err := pg.QueryRowContext(r.Context(), `SELECT snapshot FROM delivery_reports
+WHERE project_id=$1 AND id=$2 AND published_at IS NULL AND ($3::bigint=0 OR revision=$3)`, a.Project, id, revision).Scan(&raw); err != nil {
+		deliveryError(w, err)
+		return
+	}
+	var snapshot report.DeliverySnapshot
+	if err := json.Unmarshal(raw, &snapshot); err != nil {
+		deliveryError(w, err)
+		return
+	}
+	file, err := report.DeliveryDOCX(snapshot, time.Time{})
+	if err != nil {
+		deliveryError(w, err)
+		return
+	}
+	writeDeliveryDOCX(w, "artex-draft-"+id, file)
+}
+
+func deliveryWithdraw(w http.ResponseWriter, r *http.Request, pg *db.DB, a deliveryActor, id string) {
+	var input struct {
+		Reason string `json:"reason"`
+	}
+	if !deliveryUUID(id) || !deliveryDecode(w, r, &input) || !deliveryPublicText(&input.Reason, 500, true) {
+		deliveryBadInput(w, "a withdrawal reason is required")
+		return
+	}
+	ctx := r.Context()
+	err := deliveryTx(ctx, pg, a, "report.withdrawn", id, func(tx *sql.Tx) error {
+		result, err := tx.ExecContext(ctx, `UPDATE delivery_reports SET withdrawn_at=now(),withdrawn_by=$3,withdrawal_reason=$4
+WHERE project_id=$1 AND id=$2 AND published_at IS NOT NULL AND withdrawn_at IS NULL`, a.Project, id, a.label(), input.Reason)
+		return deliveryChanged(result, err)
+	})
+	deliveryResult(w, err)
+}
+
+func writeDeliveryDOCX(w http.ResponseWriter, name string, file []byte) {
 	w.Header().Set("Content-Type", "application/vnd.openxmlformats-officedocument.wordprocessingml.document")
-	w.Header().Set("Content-Disposition", `attachment; filename="artex-report-`+id+`.docx"`)
+	w.Header().Set("Content-Disposition", `attachment; filename="`+name+`.docx"`)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	_, _ = w.Write(file)
 }

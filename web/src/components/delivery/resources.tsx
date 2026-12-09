@@ -184,52 +184,76 @@ export function Access({ request }: { request: DeliveryRequest }) {
   const locale = useLocale();
   const [name, setName] = useState("");
   const [role, setRole] = useState("customer");
-  const [token, setToken] = useState("");
+  const [issuedKey, setIssuedKey] = useState<{ token: string; expires_at: string }>();
+  const [lifetime, setLifetime] = useState("30");
+  const [rotating, setRotating] = useState<Member>();
   const [busy, setBusy] = useState(false);
   const members = useRows<Member>(request, "/members");
   const audit = useRows<Audit>(request, "/audit");
+  const days = Number(lifetime);
+  const validLifetime = Number.isInteger(days) && days >= 1 && days <= 365;
+
+  async function issue(path: string, member?: { name: string; role: string }) {
+    if (!validLifetime) return;
+    setBusy(true);
+    try {
+      const result = await request<{ token: string; expires_at: string }>(path, jsonRequest("POST", { ...member, ttl_days: days }));
+      setIssuedKey(result);
+      if (member) setName("");
+      setRotating(undefined);
+      members.reload();
+      audit.reload();
+    } catch {
+      toast.error(t("failed"));
+    } finally {
+      setBusy(false);
+    }
+  }
+
   return <div className="grid gap-4 lg:grid-cols-2">
     <Section title={t("access")}>
+      <Field label={t("keyLifetime")}><Input type="number" value={lifetime} min={1} max={365}
+        onChange={(event) => setLifetime(event.target.value)} /></Field>
       <form className="grid gap-3" onSubmit={async (event) => {
         event.preventDefault();
-        setBusy(true);
-        try {
-          const result = await request<{ token: string }>("/members", jsonRequest("POST", { name, role }));
-          setToken(result.token);
-          setName("");
-          members.reload();
-          audit.reload();
-        } catch {
-          toast.error(t("failed"));
-        } finally {
-          setBusy(false);
-        }
+        await issue("/members", { name, role });
       }}>
         <TextField label={t("member")} value={name} change={setName} max={100} required />
         <Field label={t("role")}><select className={selectStyle} value={role} onChange={(event) => setRole(event.target.value)}>
           <option value="customer">{t("customer")}</option><option value="analyst">{t("analyst")}</option>
         </select></Field>
-        <Button type="submit" disabled={busy}>{t("issue")}</Button>
+        <Button type="submit" disabled={busy || !validLifetime}>{t("issue")}</Button>
       </form>
-      {token && <div className="grid gap-2 rounded-md border p-3">
+      {issuedKey && <div className="grid gap-2 rounded-md border p-3">
         <p className="text-sm">{t("keyOnce")}</p>
-        <code className="break-all text-sm">{token}</code>
+        <code className="break-all text-sm">{issuedKey.token}</code>
+        <p className="text-sm">{t("expiresAt", { date: new Date(issuedKey.expires_at).toLocaleString(locale) })}</p>
         <div className="flex gap-2">
           <Button variant="outline" onClick={async () => {
-            const copied = await copyText(token);
+            const copied = await copyText(issuedKey.token);
             if (copied) toast.success(t("copied")); else toast.error(t("failed"));
           }}>{t("copy")}</Button>
-          <Button variant="outline" onClick={() => setToken("")}>{t("close")}</Button>
+          <Button variant="outline" onClick={() => setIssuedKey(undefined)}>{t("close")}</Button>
         </div>
       </div>}
       {members.failed && <Button variant="outline" onClick={members.reload}>{t("retry")}</Button>}
       {members.rows?.map((row) => <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border p-2 text-sm" key={row.id}>
-        <span>{row.name} · {t(row.role)}</span>
-        {row.revoked_at ? <span>{t("revoked")}</span> : <Button size="sm" variant="outline" disabled={busy} onClick={async () => {
+        <div className="grid gap-1">
+          <span>{row.name} · {t(row.role)}</span>
+          <span className="text-xs text-muted-foreground">
+            {row.revoked_at ? t("revoked") : row.expires_at
+              ? t(new Date(row.expires_at).getTime() <= Date.now() ? "expiredAt" : "expiresAt", { date: new Date(row.expires_at).toLocaleString(locale) })
+              : t("legacyKey")}
+          </span>
+        </div>
+        {!row.revoked_at && <div className="flex flex-wrap gap-2">
+        <Button size="sm" variant="outline" disabled={busy} onClick={() => setRotating(row)}>{t("rotateKey")}</Button>
+        <Button size="sm" variant="outline" disabled={busy} onClick={async () => {
           setBusy(true);
           try {
             await request("/members/" + row.id, { method: "DELETE" });
-            setToken("");
+            setIssuedKey(undefined);
+            setRotating(undefined);
             members.reload();
             audit.reload();
           } catch {
@@ -237,7 +261,15 @@ export function Access({ request }: { request: DeliveryRequest }) {
           } finally {
             setBusy(false);
           }
-        }}>{t("revoke")}</Button>}
+        }}>{t("revoke")}</Button>
+        </div>}
+        {rotating?.id === row.id && <div className="grid w-full gap-2">
+          <p>{t("rotateKeyHelp", { name: row.name })}</p>
+          <div className="flex flex-wrap gap-2">
+            <Button size="sm" disabled={busy || !validLifetime} onClick={() => void issue("/members/" + row.id)}>{t("rotateKey")}</Button>
+            <Button size="sm" variant="outline" disabled={busy} onClick={() => setRotating(undefined)}>{t("cancelEdit")}</Button>
+          </div>
+        </div>}
       </div>)}
     </Section>
     <Section title={t("audit")}>

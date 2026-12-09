@@ -7,8 +7,10 @@ import { toast } from "sonner";
 
 import { TrafficEvidenceViewer } from "@/components/traffic-evidence-viewer";
 import { Button } from "@/components/ui/button";
+
+import { FindingAttribution } from "./attribution";
 import {
-  type DeliveryRequest, type Document, documentKey, emptyReview, type Finding,
+  type DeliveryRequest, type Document, documentKey, type DraftSource, emptyReview, type Finding,
   type FindingDetail, jsonRequest, type Report, type ReportLanguage, type ReportPage, type Review, type Role,
   type Selection, type Template,
 } from "./data";
@@ -16,31 +18,48 @@ import { Field, Section, selectStyle, TextField } from "./fields";
 
 const statuses = ["confirmed", "all", "pending", "in_progress", "resolved", "fixed", "false_positive", "ignored", "duplicate", "risk_accepted"];
 
-export function DraftForm({ request, created, canReadTraffic }: {
+function templateKey(template: Pick<Template, "name" | "version">) {
+  return JSON.stringify([template.name, template.version]);
+}
+
+export function DraftForm({ request, created, canReadTraffic, source, cancel }: {
   request: DeliveryRequest; created: (id: string) => void; canReadTraffic: boolean;
+  source?: DraftSource; cancel: () => void;
 }) {
   const t = useTranslations("delivery");
   const locale = useLocale();
+  const initial = source?.report.snapshot;
+  const originalTemplate = initial?.template ? { name: initial.template, version: initial.template_version } : undefined;
   const [status, setStatus] = useState("confirmed");
   const [query, setQuery] = useState("");
   const [search, setSearch] = useState("");
   const [before, setBefore] = useState<string[]>([]);
   const [findings, setFindings] = useState<Finding[]>([]);
-  const [selected, setSelected] = useState<Selection[]>([]);
+  const [selected, setSelected] = useState<Selection[]>(() => initial?.findings.map((finding) => ({
+    id: finding.id,
+    evidence: finding.evidence.map((entry) => entry.id),
+    evidence_captions: Object.fromEntries(finding.evidence.flatMap((entry) => entry.caption ? [[entry.id, entry.caption]] : [])),
+    include_note: finding.include_note ?? Boolean(finding.review.evidence_note),
+  })) ?? []);
   const [focused, setFocused] = useState("");
   const [templates, setTemplates] = useState<Template[]>([]);
   const [documents, setDocuments] = useState<Document[]>([]);
   const [docQuery, setDocQuery] = useState("");
   const [docSearch, setDocSearch] = useState("");
-  const [citations, setCitations] = useState<Document[]>([]);
-  const [template, setTemplate] = useState("none");
-  const [title, setTitle] = useState("");
-  const [summary, setSummary] = useState("");
-  const [language, setLanguage] = useState<ReportLanguage>(locale === "ko" ? "ko" : "en");
+  const [citations, setCitations] = useState<Pick<Document, "id" | "name" | "version">[]>(initial?.citations ?? []);
+  const [template, setTemplate] = useState(originalTemplate ? templateKey(originalTemplate) : "none");
+  const [title, setTitle] = useState(initial?.title ?? "");
+  const [summary, setSummary] = useState(initial?.summary ?? "");
+  const [language, setLanguage] = useState<ReportLanguage>(initial ? initial.language ?? "ko" : locale === "ko" ? "ko" : "en");
   const [busy, setBusy] = useState(false);
   const [loading, setLoading] = useState(true);
   const [failed, setFailed] = useState(false);
   const [retry, setRetry] = useState(0);
+  const editing = source?.action === "edit";
+  const replaces = source?.action === "replace" ? source.id : source?.report.replaces_id;
+  const unattributed = status === "unattributed";
+  const templateOptions = originalTemplate && !templates.some((item) => templateKey(item) === templateKey(originalTemplate))
+    ? [...templates, originalTemplate] : templates;
 
   const cursor = before.at(-1);
   useEffect(() => {
@@ -82,15 +101,18 @@ export function DraftForm({ request, created, canReadTraffic }: {
           event.preventDefault();
           setBefore([]);
           setSearch(query);
+          setFocused("");
           refreshList();
         }}>
           <TextField label={t("search")} value={query} change={setQuery} />
           <Field label={t("status")}><select value={status} className={selectStyle} onChange={(event) => {
             setStatus(event.target.value);
             setBefore([]);
+            setFocused("");
             setLoading(true);
           }}>
             {statuses.map((value) => <option key={value} value={value}>{t("codes." + value)}</option>)}
+            {canReadTraffic && <option value="unattributed">{t("unattributed")}</option>}
           </select></Field>
           <Button type="submit" variant="outline">{t("search")}</Button>
         </form>
@@ -102,14 +124,16 @@ export function DraftForm({ request, created, canReadTraffic }: {
               const checked = selected.some((value) => value.id === finding.id);
               return <div className="flex min-w-0 flex-wrap items-center justify-between gap-2 rounded-md border p-2" key={finding.id}>
                 <label className="flex min-w-0 items-start gap-2 text-sm">
-                  <input type="checkbox" checked={checked} disabled={!checked && (!finding.reviewed || selected.length >= 50)}
+                  <input type="checkbox" checked={checked} disabled={unattributed || (!checked && (!finding.reviewed || selected.length >= 50))}
                     onChange={() => setSelected((values) => checked ? values.filter((value) => value.id !== finding.id)
                       : [...values, { id: finding.id, evidence: [], include_note: false }])} />
                   <span className="break-words">{finding.name || "#" + finding.id}
                     <span className="block text-xs text-muted-foreground">{finding.severity} · {t("codes." + finding.status)}</span>
                   </span>
                 </label>
-                <Button variant="outline" size="sm" onClick={() => setFocused(finding.id)}>{t("review")}</Button>
+                <Button variant="outline" size="sm" onClick={() => setFocused(finding.id)}>
+                  {t(unattributed ? "assignAsset" : "review")}
+                </Button>
               </div>;
             })}
           </div>}
@@ -124,20 +148,24 @@ export function DraftForm({ request, created, canReadTraffic }: {
           }}>{t("next")}</Button>
         </div>
       </Section>
-      {focused && <FindingReview key={focused} id={focused} request={request} canReadTraffic={canReadTraffic}
+      {focused && unattributed && <FindingAttribution key={focused} id={focused} request={request}
+        saved={() => { setFocused(""); refreshList(); }} />}
+      {focused && !unattributed && <FindingReview key={focused} id={focused} request={request} canReadTraffic={canReadTraffic}
         saved={() => setFindings((rows) => rows.map((row) => row.id === focused ? { ...row, reviewed: true } : row))}
         selection={selected.find((value) => value.id === focused)}
         update={(selection) => setSelected((values) => values.map((value) => value.id === selection.id ? selection : value))} />}
     </div>
-    <Section title={t("draft")}>
+    <Section title={t(editing ? "editDraft" : replaces ? "replaceReport" : "draft")}>
+      {replaces && <p className="text-sm text-muted-foreground">{t("replacementHelp")}</p>}
       <form className="grid gap-3" onSubmit={async (event) => {
         event.preventDefault();
-        const chosen = templates[Number(template)];
+        const chosen = templateOptions.find((item) => templateKey(item) === template);
         setBusy(true);
         try {
-          const result = await request<{ id: string }>("/reports", jsonRequest("POST", {
+          const result = await request<{ id: string }>(editing ? "/reports/" + source.id : "/reports", jsonRequest(editing ? "PUT" : "POST", {
             title, summary, language, template: chosen?.name ?? "", template_version: chosen?.version ?? 0, findings: selected,
             citations: citations.map(({ id, version }) => ({ id, version })),
+            revision: editing ? source.report.revision : 0, replaces_id: replaces ?? "",
           }));
           created(result.id);
         } catch (error) {
@@ -155,7 +183,7 @@ export function DraftForm({ request, created, canReadTraffic }: {
         </select></Field>
         <Field label={t("template")}><select className={selectStyle} value={template} onChange={(event) => setTemplate(event.target.value)}>
           <option value="none">{t("defaultTemplate")}</option>
-          {templates.map((row, index) => <option key={row.name + row.version} value={index}>{row.name} · v{row.version}</option>)}
+          {templateOptions.map((row) => <option key={templateKey(row)} value={templateKey(row)}>{row.name} · v{row.version}</option>)}
         </select></Field>
         <fieldset className="grid max-h-52 gap-2 overflow-auto rounded-md border p-2">
           <legend className="text-sm font-medium">{t("citations")}</legend>
@@ -185,7 +213,10 @@ export function DraftForm({ request, created, canReadTraffic }: {
               onClick={() => setSelected((values) => values.filter((item) => item.id !== value.id))}>{t("remove")}</Button>
           </div>)}
         </div>}
-        <Button type="submit" disabled={busy || selected.length === 0}>{t("createDraft")}</Button>
+        <div className="flex flex-wrap gap-2">
+          <Button type="submit" disabled={busy || selected.length === 0}>{t(editing ? "saveDraft" : "createDraft")}</Button>
+          {source && <Button type="button" variant="outline" disabled={busy} onClick={cancel}>{t("cancelEdit")}</Button>}
+        </div>
       </form>
     </Section>
   </div>;
@@ -231,6 +262,12 @@ function FindingReview({ id, request, saved, selection, update, canReadTraffic }
           setBusy(false);
         }
       }}>
+        {((!review.title && detail.suggested_title) || (!review.remediation && detail.suggested_remediation)) &&
+          <Button type="button" variant="outline" onClick={() => setReview((current) => ({
+            ...current,
+            title: current.title || detail.suggested_title,
+            remediation: current.remediation || detail.suggested_remediation,
+          }))}>{t("useReviewSuggestions")}</Button>}
         {fields.map((field) => <TextField key={field} label={t("reviewFields." + field)}
           value={review[field]} change={(value) => setReview((current) => ({ ...current, [field]: value }))}
           multiline={field !== "title" && field !== "vector"} required={field !== "vector" && field !== "evidence_note"}
@@ -275,8 +312,9 @@ function FindingReview({ id, request, saved, selection, update, canReadTraffic }
   </Section>;
 }
 
-export function ReportHistory({ request, role, selected, select }: {
+export function ReportHistory({ request, role, selected, select, openDraft }: {
   request: DeliveryRequest; role: Role; selected: string; select: (value: string) => void;
+  openDraft: (source: DraftSource) => void;
 }) {
   const t = useTranslations("delivery");
   const locale = useLocale();
@@ -301,7 +339,8 @@ export function ReportHistory({ request, role, selected, select }: {
             className="h-auto min-h-12 flex-col items-start whitespace-normal text-left" onClick={() => select(row.id)}>
             <span>{row.title}</span>
             <span className="text-xs text-muted-foreground">
-              {t(row.published_at ? "published" : "draft")} · {new Date(row.published_at ?? row.created_at).toLocaleDateString(locale)}
+              {t(row.replaced_by ? "superseded" : row.withdrawn_at ? "withdrawn" : row.published_at ? "published" : "draft")}
+              {" · " + new Date(row.withdrawn_at ?? row.published_at ?? row.created_at).toLocaleDateString(locale)}
               {row.stale && " · " + t("changed")}
             </span>
             {(row.published_by ?? row.created_by) && <span className="break-all text-xs">{row.published_by ?? row.created_by}</span>}
@@ -316,18 +355,22 @@ export function ReportHistory({ request, role, selected, select }: {
       </div>
     </Section>
     {selected && <ReportPreview key={selected + "/" + version} request={request} role={role} id={selected}
-      published={() => setVersion((value) => value + 1)} />}
+      stale={rows?.find((row) => row.id === selected)?.stale}
+      reload={() => setVersion((value) => value + 1)} select={select} openDraft={openDraft} />}
   </div>;
 }
 
-function ReportPreview({ request, role, id, published }: {
-  request: DeliveryRequest; role: Role; id: string; published: () => void;
+function ReportPreview({ request, role, id, stale, reload, select, openDraft }: {
+  request: DeliveryRequest; role: Role; id: string; stale?: boolean; reload: () => void;
+  select: (id: string) => void; openDraft: (source: DraftSource) => void;
 }) {
   const t = useTranslations("delivery");
   const [data, setData] = useState<ReportPage>();
   const [failed, setFailed] = useState(false);
   const [busy, setBusy] = useState(false);
   const [confirmed, setConfirmed] = useState(false);
+  const [withdrawing, setWithdrawing] = useState(false);
+  const [reason, setReason] = useState("");
   const [retry, setRetry] = useState(0);
   useEffect(() => {
     let active = true;
@@ -339,7 +382,30 @@ function ReportPreview({ request, role, id, published }: {
   if (failed) return <Button variant="outline" onClick={() => setRetry((value) => value + 1)}>{t("retry")}</Button>;
   if (!data) return <p role="status">{t("loading")}</p>;
   const { snapshot } = data;
+  const report = data;
+  async function download(preview: boolean) {
+    setBusy(true);
+    try {
+      const path = preview ? "/preview/" + id + "?revision=" + report.revision : "/download/" + id;
+      const blob = await request<Blob>(path, undefined, true);
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = (preview ? "artex-draft-" : "artex-report-") + id + ".docx";
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch {
+      toast.error(t("failed"));
+    } finally {
+      setBusy(false);
+    }
+  }
+
   return <Section title={snapshot.title}>
+    {stale && <p role="status" className="text-sm text-muted-foreground">{t("refreshDraftHelp")}</p>}
+    {data.withdrawn_at && <p className="text-sm">{t(data.replaced_by ? "superseded" : "withdrawn")}
+      {data.withdrawal_reason ? " · " + data.withdrawal_reason : ""}</p>}
+    {data.replaced_by && <Button type="button" variant="outline" onClick={() => select(data.replaced_by ?? "")}>{t("openReplacement")}</Button>}
     {snapshot.logo && <Image unoptimized src={"data:image/png;base64," + snapshot.logo.png} width={snapshot.logo.width}
       height={snapshot.logo.height} alt={t("logo")} className="h-auto max-h-24 w-auto max-w-52 object-contain object-left" />}
     <p className="text-sm text-muted-foreground">{[snapshot.project, snapshot.issuer, snapshot.author].filter(Boolean).join(" · ")}</p>
@@ -361,35 +427,58 @@ function ReportPreview({ request, role, id, published }: {
       <strong>{t("citations")}</strong>
       {snapshot.citations.map((row) => <p key={documentKey(row)}>{row.name} · v{row.version}</p>)}
     </div>}
-    {data.published_at ? <Button disabled={busy} onClick={async () => {
-      setBusy(true);
-      try {
-        const blob = await request<Blob>("/download/" + id, undefined, true);
-        const url = URL.createObjectURL(blob);
-        const link = document.createElement("a");
-        link.href = url;
-        link.download = "artex-report-" + id + ".docx";
-        link.click();
-        setTimeout(() => URL.revokeObjectURL(url), 1000);
-      } catch {
-        toast.error(t("failed"));
-      } finally {
-        setBusy(false);
-      }
-    }}>{t("download")}</Button> : role === "admin" && <div className="grid gap-2">
-      <label className="flex gap-2 text-sm"><input type="checkbox" checked={confirmed}
-        onChange={(event) => setConfirmed(event.target.checked)} />{t("confirmPreview")}</label>
-      <Button disabled={busy || !confirmed} onClick={async () => {
+    {data.published_at ? <>
+      <div className="flex flex-wrap gap-2">
+        <Button disabled={busy} onClick={() => void download(false)}>{t("download")}</Button>
+        {role !== "customer" && !data.replaced_by && <Button variant="outline" disabled={busy}
+          onClick={() => openDraft({ id, report, action: "replace" })}>{t("replaceReport")}</Button>}
+        {role === "admin" && !data.withdrawn_at && !withdrawing && <Button variant="outline" disabled={busy}
+          onClick={() => setWithdrawing(true)}>{t("withdrawReport")}</Button>}
+      </div>
+      {withdrawing && <form className="grid gap-2" onSubmit={async (event) => {
+        event.preventDefault();
+        if (!reason.trim()) return;
         setBusy(true);
         try {
-          await request("/reports/" + id, jsonRequest("POST", { reviewed: confirmed }));
-          published();
+          await request("/withdraw/" + id, jsonRequest("POST", { reason }));
+          toast.success(t("withdrawn"));
+          reload();
         } catch (error) {
           toast.error(t(error instanceof Error && error.message === "409" ? "changed" : "failed"));
         } finally {
           setBusy(false);
         }
-      }}>{t("publish")}</Button>
+      }}>
+        <TextField label={t("withdrawalReason")} value={reason} change={setReason} max={500} required multiline />
+        <div className="flex gap-2">
+          <Button type="submit" variant="destructive" disabled={busy || !reason.trim()}>{t("withdrawReport")}</Button>
+          <Button type="button" variant="outline" disabled={busy} onClick={() => setWithdrawing(false)}>{t("cancelEdit")}</Button>
+        </div>
+      </form>}
+    </> : role !== "customer" && <div className="grid gap-2">
+      <div className="flex flex-wrap gap-2">
+        <Button type="button" variant="outline" disabled={busy} onClick={() => openDraft({ id, report, action: "edit" })}>{t("editDraft")}</Button>
+        <Button type="button" variant="outline" disabled={busy} onClick={() => void download(true)}>{t("previewDocx")}</Button>
+      </div>
+      {role === "admin" && <>
+        {data.replaces_id && <p className="text-sm text-muted-foreground">{t("replacementHelp")}</p>}
+        <label className="flex gap-2 text-sm"><input type="checkbox" checked={confirmed} disabled={stale}
+          onChange={(event) => setConfirmed(event.target.checked)} />{t("confirmPreview")}</label>
+        <Button disabled={busy || !confirmed || stale} onClick={async () => {
+          setBusy(true);
+          try {
+            await request("/reports/" + id, jsonRequest("POST", { reviewed: confirmed, revision: data.revision }));
+            reload();
+          } catch (error) {
+            if (error instanceof Error && error.message === "409") {
+              toast.error(t("refreshDraftHelp"));
+              reload();
+            } else toast.error(t("failed"));
+          } finally {
+            setBusy(false);
+          }
+        }}>{t("publish")}</Button>
+      </>}
     </div>}
   </Section>;
 }

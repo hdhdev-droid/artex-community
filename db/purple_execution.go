@@ -94,6 +94,28 @@ const executionSnapshotScopeSQL = `CASE WHEN jsonb_typeof(e.diagnosis_snapshot->
  FROM jsonb_array_elements(e.diagnosis_snapshot->'constraints') c),'[]'::jsonb)) END`
 
 const executionStateSQL = `CASE WHEN ((e.source_kind='file' AND e.source_id=0 AND e.source_revision=1 AND e.source_snapshot->>'kind'='file') OR (e.source_kind='splunk' AND s.enabled AND s.revision=e.source_revision AND s.config=e.source_snapshot->'config')) AND p.revision=(e.plan_snapshot->>'revision')::bigint AND f.evidence_version=e.evidence_version AND ` + defenseSourceFingerprintSQL + `=e.source_fingerprint AND ` + executionCurrentScopeSQL + `=` + executionSnapshotScopeSQL + ` THEN 'current' ELSE 'stale' END`
+
+// DeliveryDefenseObservationsSQL returns the current, public summaries of observations for the outer finding f.
+const DeliveryDefenseObservationsSQL = `COALESCE((SELECT jsonb_agg(jsonb_build_object(
+	'id', observations.id::text, 'source', observations.source, 'detection', observations.detection,
+	'prevention', observations.prevention, 'date',
+	to_char(observations.observed AT TIME ZONE 'Asia/Seoul','YYYY-MM-DD HH24:MI') || ' KST')
+	ORDER BY observations.observed, observations.source, observations.id)
+	FROM (
+	(SELECT v.id,'manual' AS source,v.detection,v.prevention,v.observed_at AS observed
+	FROM finding_defense_validations v JOIN finding_defense_plans p ON p.finding_id=v.finding_id
+	WHERE v.finding_id=f.id AND v.plan_revision=p.revision AND v.evidence_version=f.evidence_version
+	AND v.source_fingerprint=` + defenseSourceFingerprintSQL + `
+	ORDER BY v.observed_at DESC,v.id DESC LIMIT 2)
+	UNION ALL
+	(SELECT a.id,'assessed' AS source,a.detection,a.prevention,a.created_at AS observed
+	FROM finding_defense_assessments a JOIN finding_defense_executions e ON e.id=a.execution_id
+	JOIN finding_defense_plans p ON p.finding_id=e.finding_id
+	LEFT JOIN security_sources s ON s.id=e.source_id
+	WHERE a.finding_id=f.id AND e.finding_id=f.id AND (` + executionStateSQL + `)='current'
+	ORDER BY a.created_at DESC,a.id DESC LIMIT 2)
+	) observations),'[]'::jsonb)`
+
 const executionSelect = `SELECT e.id,e.finding_id,e.source_id,e.source_kind,e.retest_id,e.correlation_id::text,e.source_revision,e.source_snapshot,e.diagnosis_snapshot,e.plan_snapshot,e.evidence_version,e.source_fingerprint,e.baseline_id,e.remediation_note,e.created_at,` + executionRetestSQL + `,` + executionStateSQL + `
  FROM finding_defense_executions e JOIN findings f ON f.id=e.finding_id
  LEFT JOIN finding_defense_plans p ON p.finding_id=f.id LEFT JOIN security_sources s ON s.id=e.source_id

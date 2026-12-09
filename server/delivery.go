@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -26,6 +27,7 @@ type deliveryActor struct {
 	Project     string `json:"project"`
 	ProjectName string `json:"project_name,omitempty"`
 	ID          string `json:"-"`
+	TokenHash   []byte `json:"-"`
 }
 
 func (a deliveryActor) label() string {
@@ -64,9 +66,10 @@ func (s *Server) deliveryShared(w http.ResponseWriter, r *http.Request) {
 	}
 	hash := sha256.Sum256([]byte(token))
 	var a deliveryActor
+	a.TokenHash = hash[:]
 	err := pg.QueryRowContext(r.Context(), `SELECT m.id::text, m.project_id::text, m.name, m.role, p.name
 FROM delivery_members m JOIN delivery_projects p ON p.id=m.project_id
-WHERE m.token_hash=$1 AND m.revoked_at IS NULL`, hash[:]).
+WHERE m.token_hash=$1 AND m.revoked_at IS NULL AND (m.expires_at IS NULL OR m.expires_at>now())`, hash[:]).
 		Scan(&a.ID, &a.Project, &a.Name, &a.Role, &a.ProjectName)
 	if errors.Is(err, sql.ErrNoRows) {
 		writeErr(w, 401, "invalid project access key")
@@ -184,7 +187,11 @@ func (s *Server) deliveryProject(w http.ResponseWriter, r *http.Request, a deliv
 			return
 		}
 		if r.Method == "POST" && item == "" && a.Role != "customer" {
-			deliveryDraft(w, r, pg, a)
+			deliveryDraft(w, r, pg, a, "")
+			return
+		}
+		if r.Method == "PUT" && item != "" && a.Role != "customer" {
+			deliveryDraft(w, r, pg, a, item)
 			return
 		}
 		if r.Method == "POST" && item != "" && a.Role == "admin" {
@@ -194,6 +201,16 @@ func (s *Server) deliveryProject(w http.ResponseWriter, r *http.Request, a deliv
 	case "download":
 		if r.Method == "GET" && item != "" {
 			deliveryDownload(w, r, pg, a, item)
+			return
+		}
+	case "preview":
+		if r.Method == "GET" && item != "" && a.Role != "customer" {
+			deliveryPreview(w, r, pg, a, item)
+			return
+		}
+	case "withdraw":
+		if r.Method == "POST" && item != "" && a.Role == "admin" {
+			deliveryWithdraw(w, r, pg, a, item)
 			return
 		}
 	case "findings":
@@ -211,6 +228,11 @@ func (s *Server) deliveryProject(w http.ResponseWriter, r *http.Request, a deliv
 	case "documents":
 		if a.Role != "customer" {
 			deliveryDocuments(w, r, pg, a, item)
+			return
+		}
+	case "attributions":
+		if a.Role == "admin" {
+			deliveryAttribution(w, r, pg, a, item)
 			return
 		}
 	case "templates":
@@ -237,35 +259,29 @@ func deliveryMembers(w http.ResponseWriter, r *http.Request, pg *db.DB, a delive
 	ctx := r.Context()
 	switch {
 	case r.Method == "GET" && id == "":
-		deliveryJSONRows(w, r, pg, `SELECT jsonb_build_object('id',id::text,'name',name,'role',role,'revoked_at',revoked_at)
+		deliveryJSONRows(w, r, pg, `SELECT jsonb_build_object('id',id::text,'name',name,'role',role,'revoked_at',revoked_at,'expires_at',expires_at)
 FROM delivery_members WHERE project_id=$1 ORDER BY created_at DESC`, a.Project)
 	case r.Method == "POST" && id == "":
 		var input struct {
-			Name string `json:"name"`
-			Role string `json:"role"`
+			Name    string `json:"name"`
+			Role    string `json:"role"`
+			TTLDays int    `json:"ttl_days"`
 		}
 		if !deliveryDecode(w, r, &input) || !deliveryText(&input.Name, 100, true) ||
-			(input.Role != "analyst" && input.Role != "customer") {
+			(input.Role != "analyst" && input.Role != "customer") || input.TTLDays < 0 || input.TTLDays > 365 {
 			deliveryBadInput(w, "invalid member")
 			return
 		}
-		token, err := randomToken(64)
-		if err != nil {
-			deliveryError(w, err)
+		deliveryIssueMember(w, r, pg, a, "", input.Name, input.Role, input.TTLDays)
+	case r.Method == "POST" && deliveryUUID(id):
+		var input struct {
+			TTLDays int `json:"ttl_days"`
+		}
+		if !deliveryDecode(w, r, &input) || input.TTLDays < 0 || input.TTLDays > 365 {
+			deliveryBadInput(w, "invalid key lifetime")
 			return
 		}
-		hash := sha256.Sum256([]byte(token))
-		id := uuid.NewString()
-		err = deliveryTx(ctx, pg, a, "member.created", id, func(tx *sql.Tx) error {
-			_, err := tx.ExecContext(ctx, `INSERT INTO delivery_members(id,project_id,name,role,token_hash) VALUES($1,$2,$3,$4,$5)`,
-				id, a.Project, input.Name, input.Role, hash[:])
-			return err
-		})
-		if err != nil {
-			deliveryError(w, err)
-			return
-		}
-		writeJSON(w, 201, map[string]string{"token": token})
+		deliveryIssueMember(w, r, pg, a, id, "", "", input.TTLDays)
 	case r.Method == "DELETE" && deliveryUUID(id):
 		err := deliveryTx(ctx, pg, a, "member.revoked", id, func(tx *sql.Tx) error {
 			result, err := tx.ExecContext(ctx, `UPDATE delivery_members SET revoked_at=now() WHERE project_id=$1 AND id=$2 AND revoked_at IS NULL`, a.Project, id)
@@ -275,6 +291,41 @@ FROM delivery_members WHERE project_id=$1 ORDER BY created_at DESC`, a.Project)
 	default:
 		writeErr(w, 404, "delivery resource unavailable")
 	}
+}
+
+func deliveryIssueMember(w http.ResponseWriter, r *http.Request, pg *db.DB, a deliveryActor, id, name, role string, days int) {
+	if days == 0 {
+		days = 30
+	}
+	expires := time.Now().UTC().AddDate(0, 0, days)
+	token, err := randomToken(64)
+	if err != nil {
+		deliveryError(w, err)
+		return
+	}
+	hash := sha256.Sum256([]byte(token))
+	ctx := r.Context()
+	create := id == ""
+	action, status := "member.rotated", http.StatusOK
+	if create {
+		id = uuid.NewString()
+		action, status = "member.created", http.StatusCreated
+	}
+	err = deliveryTx(ctx, pg, a, action, id, func(tx *sql.Tx) error {
+		if create {
+			_, err := tx.ExecContext(ctx, `INSERT INTO delivery_members(id,project_id,name,role,token_hash,expires_at)
+VALUES($1,$2,$3,$4,$5,$6)`, id, a.Project, name, role, hash[:], expires)
+			return err
+		}
+		result, err := tx.ExecContext(ctx, `UPDATE delivery_members SET token_hash=$3,expires_at=$4
+WHERE id=$1 AND project_id=$2 AND revoked_at IS NULL`, id, a.Project, hash[:], expires)
+		return deliveryChanged(result, err)
+	})
+	if err != nil {
+		deliveryError(w, err)
+		return
+	}
+	writeJSON(w, status, map[string]any{"token": token, "expires_at": expires})
 }
 
 func deliveryRows(ctx context.Context, q *sql.DB, stmt string, args ...any) ([]json.RawMessage, error) {
@@ -321,7 +372,9 @@ func deliveryTx(ctx context.Context, pg *db.DB, a deliveryActor, action, subject
 		}
 	}
 	if a.ID != "" {
-		if err := tx.QueryRowContext(ctx, `SELECT id::text FROM delivery_members WHERE id=$1 AND project_id=$2 AND revoked_at IS NULL`, a.ID, a.Project).Scan(&locked); err != nil {
+		if err := tx.QueryRowContext(ctx, `SELECT id::text FROM delivery_members
+WHERE id=$1 AND project_id=$2 AND token_hash=$3 AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at>now())`,
+			a.ID, a.Project, a.TokenHash).Scan(&locked); err != nil {
 			return err
 		}
 	}

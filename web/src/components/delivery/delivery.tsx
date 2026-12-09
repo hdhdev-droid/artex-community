@@ -8,7 +8,7 @@ import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { auth } from "@/lib/auth";
 
-import { deliveryRequest, type DeliveryRequest, type Identity, jsonRequest, type ProjectList, type Role } from "./data";
+import { deliveryRequest, type DeliveryRequest, type DraftSource, type Identity, jsonRequest, type ProjectList, type Role } from "./data";
 import { Field, Section, selectStyle, TextField } from "./fields";
 import { ReportHistory, DraftForm } from "./reports";
 import { Access, Documents, Templates } from "./resources";
@@ -136,6 +136,7 @@ function DeliveryWorkspace({ request, role, canReadTraffic = false }: {
   const t = useTranslations("delivery");
   const [tab, setTab] = useState<Tab>("reports");
   const [report, setReport] = useState("");
+  const [draftSource, setDraftSource] = useState<DraftSource>();
   const tabs: Tab[] = role === "customer" ? ["reports"] : ["reports", "draft", "documents", "templates"];
   if (role === "admin") tabs.push("access");
   return <>
@@ -143,9 +144,11 @@ function DeliveryWorkspace({ request, role, canReadTraffic = false }: {
       {tabs.map((item) => <Button key={item} variant={tab === item ? "default" : "outline"} aria-pressed={tab === item}
         onClick={() => setTab(item)}>{t(item)}</Button>)}
     </nav>
-    {tab === "reports" && <ReportHistory request={request} role={role} selected={report} select={setReport} />}
-    {tab === "draft" && <DraftForm request={request} canReadTraffic={canReadTraffic}
-      created={(id) => { setReport(id); setTab("reports"); }} />}
+    {tab === "reports" && <ReportHistory request={request} role={role} selected={report} select={setReport}
+      openDraft={(source) => { setDraftSource(source); setTab("draft"); }} />}
+    {tab === "draft" && <DraftForm key={draftSource?.id ?? "new"} request={request} canReadTraffic={canReadTraffic}
+      source={draftSource} cancel={() => { setDraftSource(undefined); setTab("reports"); }}
+      created={(id) => { setDraftSource(undefined); setReport(id); setTab("reports"); }} />}
     {tab === "documents" && <Documents request={request} />}
     {tab === "templates" && <Templates request={request} />}
     {tab === "access" && <Access request={request} />}
