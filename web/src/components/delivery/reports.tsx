@@ -243,6 +243,20 @@ function FindingReview({ id, request, saved, selection, update, canReadTraffic }
   }, [id, request, retry]);
 
   const fields = ["title", "impact", "remediation", "rationale", "vector", "evidence_note"] as const;
+  const unavailableEvidence = detail && selection ? selection.evidence.filter((selectedId) =>
+    !detail.evidence.some((row) => row.id === selectedId)) : [];
+
+  function setEvidence(evidenceId: string, include: boolean) {
+    if (!selection) return;
+    const captions = { ...selection.evidence_captions };
+    if (!include) delete captions[evidenceId];
+    update({
+      ...selection,
+      evidence_captions: captions,
+      evidence: include ? [...selection.evidence, evidenceId] : selection.evidence.filter((value) => value !== evidenceId),
+    });
+  }
+
   return <Section title={t("review") + " #" + id}>
     {!detail ? (failed ? <Button variant="outline" onClick={() => setRetry((value) => value + 1)}>{t("retry")}</Button> :
       <p role="status">{t("loading")}</p>) :
@@ -282,6 +296,12 @@ function FindingReview({ id, request, saved, selection, update, canReadTraffic }
         <input type="checkbox" checked={selection.include_note} onChange={(event) => update({ ...selection, include_note: event.target.checked })} />
         {t("includeNote")}
       </label></>}
+      {unavailableEvidence.map((evidenceId) => <div key={evidenceId} className="flex flex-wrap items-center justify-between gap-2 text-sm">
+        <span>{t("evidence")} #{evidenceId} · {t("changed")}</span>
+        <Button type="button" variant="outline" size="sm" onClick={() => setEvidence(evidenceId, false)}>
+          {t("remove")}
+        </Button>
+      </div>)}
       {detail.evidence.map((row) => {
         const checked = selection?.evidence.includes(row.id) ?? false;
         const label = "#" + row.id + " · " + t("codes." + row.role) + (row.http_status ? " · HTTP " + row.http_status : "");
@@ -289,12 +309,7 @@ function FindingReview({ id, request, saved, selection, update, canReadTraffic }
           <div className="flex flex-wrap items-center justify-between gap-2">
             {selection ? <label className="flex gap-2">
               <input type="checkbox" checked={checked} disabled={!checked && selection.evidence.length >= 20}
-                onChange={() => {
-                  const captions = { ...selection.evidence_captions };
-                  delete captions[row.id];
-                  update({ ...selection, evidence_captions: captions, evidence: checked
-                    ? selection.evidence.filter((value) => value !== row.id) : [...selection.evidence, row.id] });
-                }} />
+                onChange={(event) => setEvidence(row.id, event.target.checked)} />
               {label}
             </label> : <span>{label}</span>}
             {canReadTraffic && <Button type="button" variant="outline" size="sm" onClick={() => setBinding(row.id)}>

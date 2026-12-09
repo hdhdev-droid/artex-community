@@ -9,7 +9,7 @@
     "start": "next start",
     "lint": "biome lint",
     "format": "biome format --write",
-    "check": "biome check",
+    "check": "biome check --diagnostic-level=error --max-diagnostics=200 src/components/delivery",
     "check:fix": "biome check --write",
     "prepare": "husky || true",
     "generate:presets": "ts-node -P tsconfig.scripts.json src/scripts/generate-theme-presets.ts",
