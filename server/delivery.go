@@ -215,7 +215,7 @@ func (s *Server) deliveryProject(w http.ResponseWriter, r *http.Request, a deliv
 		}
 	case "templates":
 		if a.Role != "customer" {
-			deliveryTemplates(w, r, pg, a)
+			deliveryTemplates(w, r, pg, a, item)
 			return
 		}
 	case "members":
