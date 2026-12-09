@@ -133,6 +133,8 @@ Upstream provides several methods: an install script (`./install.sh`), precompil
 
 ## Configuration
 
+PDF import in Delivery extracts searchable text with Poppler's `pdftotext`. The Docker images include it. When running the standalone binary, install Poppler and make `pdftotext` available on the server's PATH to enable PDF import.
+
 **Database** (`config.json`, or override with the `ARTEX_PG_DSN` environment variable):
 
 ```json

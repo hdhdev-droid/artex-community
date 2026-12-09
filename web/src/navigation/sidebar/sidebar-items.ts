@@ -80,6 +80,7 @@ export const sidebarItems: NavGroup[] = [
       { id: "closed-loop", title: "Closed-loop", url: "/closed-loop", icon: FolderSync },
       { id: "security-sources", title: "Security log sources", url: "/function/purple/sources", icon: Plug },
       { id: "findings", title: "发现", url: "/function/findings", icon: Bug },
+      { id: "delivery", title: "Customer reports", url: "/function/delivery", icon: ScrollText },
       { id: "traffic", title: "流量", url: "/function/traffic", icon: Activity },
       { id: "commands", title: "工具执行", url: "/function/commands", icon: Terminal },
       { id: "llm-records", title: "LLM 录制", url: "/function/llm-records", icon: Radio },

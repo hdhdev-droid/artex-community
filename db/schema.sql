@@ -1498,6 +1498,72 @@ CREATE TABLE IF NOT EXISTS finding_defense_assessments (
 CREATE INDEX IF NOT EXISTS idx_finding_defense_assessments_history ON finding_defense_assessments(execution_id,id DESC);
 ALTER TABLE finding_defense_assessments ADD COLUMN IF NOT EXISTS diagnostics JSONB NOT NULL DEFAULT '[]';
 
+-- Customer reporting has its own project-scoped accounts and release history.
+CREATE TABLE IF NOT EXISTS delivery_projects (
+    id UUID PRIMARY KEY,
+    company_id BIGINT NOT NULL REFERENCES companies(id) ON DELETE CASCADE,
+    task_id BIGINT REFERENCES tasks(id) ON DELETE SET NULL,
+    name TEXT NOT NULL,
+    UNIQUE (company_id, task_id)
+);
+CREATE TABLE IF NOT EXISTS delivery_members (
+    id UUID PRIMARY KEY,
+    project_id UUID NOT NULL REFERENCES delivery_projects(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    role TEXT NOT NULL CHECK (role IN ('analyst','customer')),
+    token_hash BYTEA NOT NULL UNIQUE,
+    revoked_at TIMESTAMPTZ,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_delivery_members_project ON delivery_members(project_id);
+CREATE TABLE IF NOT EXISTS delivery_triage (
+    project_id UUID NOT NULL REFERENCES delivery_projects(id) ON DELETE CASCADE,
+    finding_id BIGINT NOT NULL REFERENCES findings(id) ON DELETE CASCADE,
+    revision BIGINT NOT NULL DEFAULT 1,
+    details JSONB NOT NULL,
+    PRIMARY KEY (project_id, finding_id)
+);
+CREATE TABLE IF NOT EXISTS delivery_documents (
+    project_id UUID NOT NULL REFERENCES delivery_projects(id) ON DELETE CASCADE,
+    id UUID NOT NULL,
+    version INT NOT NULL CHECK (version > 0),
+    name TEXT NOT NULL,
+    content TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (project_id, id, version)
+);
+CREATE TABLE IF NOT EXISTS delivery_templates (
+    project_id UUID NOT NULL REFERENCES delivery_projects(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    version INT NOT NULL CHECK (version > 0),
+    issuer TEXT NOT NULL,
+    author TEXT NOT NULL,
+    logo JSONB,
+    PRIMARY KEY (project_id, name, version)
+);
+CREATE TABLE IF NOT EXISTS delivery_reports (
+    id UUID PRIMARY KEY,
+    project_id UUID NOT NULL REFERENCES delivery_projects(id) ON DELETE CASCADE,
+    snapshot JSONB NOT NULL,
+    created_by TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    published_by TEXT,
+    published_at TIMESTAMPTZ,
+    docx BYTEA,
+    CHECK ((published_at IS NULL AND published_by IS NULL AND docx IS NULL) OR
+           (published_at IS NOT NULL AND published_by IS NOT NULL AND docx IS NOT NULL))
+);
+CREATE INDEX IF NOT EXISTS idx_delivery_reports_project ON delivery_reports(project_id, created_at DESC);
+CREATE TABLE IF NOT EXISTS delivery_audit (
+    id BIGSERIAL PRIMARY KEY,
+    project_id UUID NOT NULL REFERENCES delivery_projects(id) ON DELETE CASCADE,
+    actor TEXT NOT NULL,
+    action TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_delivery_audit_project ON delivery_audit(project_id, id DESC);
+
 -- Freeze the first terminal retest metadata; never copy its large agent prompt
 -- snapshot. This also covers stop-on-conversation-delete and restart recovery.
 CREATE OR REPLACE FUNCTION cache_defense_retest_state() RETURNS trigger LANGUAGE plpgsql AS $$
