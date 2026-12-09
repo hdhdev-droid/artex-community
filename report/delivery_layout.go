@@ -123,7 +123,7 @@ func (d deliveryDoc) findingTable(finding DeliveryFinding) {
 		rows = append(rows, [2]string{d.tr("증거 ", "Evidence ") + evidence.ID, description})
 	}
 	for _, defense := range finding.Defense {
-		rows = append(rows, [2]string{d.tr("방어 검증", "Defense validation"), fmt.Sprintf("%s · %s / %s · %s",
+		rows = append(rows, [2]string{d.tr("방어 관측", "Defense observation"), fmt.Sprintf("%s · %s / %s · %s",
 			d.label(defense.Source), d.label(defense.Detection), d.label(defense.Prevention), defense.Date)})
 	}
 	d.table(rows)
