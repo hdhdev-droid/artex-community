@@ -219,7 +219,7 @@ const deliveryFindingChangedSQL = `NOT EXISTS (SELECT 1` + deliveryFindingScope 
 AND f.id::text=entry->>'id' AND ` + deliveryReviewRevision + `=entry->>'review_revision'
 AND f.evidence_version::text=entry->>'evidence_version'
 AND ` + deliveryStatus + `=entry->>'status' AND ` + deliverySeverity + `=entry->>'severity'
-AND ` + deliveryAttributionRevision + `=entry->>'attribution_revision'
+AND (NOT (entry ? 'attribution_revision') OR ` + deliveryAttributionRevision + `=entry->>'attribution_revision')
 AND ` + db.DeliveryDefenseObservationsSQL + `=COALESCE(entry->'defense','[]'::jsonb))`
 
 func deliveryReadReports(w http.ResponseWriter, r *http.Request, pg *db.DB, a deliveryActor, id string) {
@@ -240,8 +240,10 @@ func deliveryReadReports(w http.ResponseWriter, r *http.Request, pg *db.DB, a de
 'published_by',CASE WHEN $2 THEN NULL ELSE r.published_by END,
 'withdrawn_at',r.withdrawn_at,
 'replaced_by',CASE WHEN $2 THEN NULL ELSE `+successor+` END,
-'stale',CASE WHEN $2 OR r.published_at IS NOT NULL THEN false ELSE EXISTS (
-    SELECT 1 FROM jsonb_array_elements(r.snapshot->'findings') entry WHERE `+deliveryFindingChangedSQL+`) END)
+'stale',CASE WHEN $2 OR r.withdrawn_at IS NOT NULL THEN false ELSE EXISTS (
+    SELECT 1 FROM jsonb_array_elements(r.snapshot->'findings') entry
+    WHERE (r.published_at IS NULL AND NOT (entry ? 'attribution_revision'))
+    OR `+deliveryFindingChangedSQL+`) END)
 FROM delivery_reports r WHERE r.project_id=$1
 AND (NOT $2 OR (r.published_at IS NOT NULL AND r.withdrawn_at IS NULL))
 ORDER BY r.created_at DESC,r.id LIMIT 50 OFFSET $3`, a.Project, a.Role == "customer", offset)
@@ -317,7 +319,7 @@ FROM delivery_reports WHERE project_id=$1 AND id=$2 AND published_at IS NULL FOR
 		}
 		var changed bool
 		err = tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM jsonb_array_elements($2::jsonb->'findings') entry
-WHERE `+deliveryFindingChangedSQL+`)`, a.Project, string(body)).Scan(&changed)
+WHERE NOT (entry ? 'attribution_revision') OR `+deliveryFindingChangedSQL+`)`, a.Project, string(body)).Scan(&changed)
 		if err != nil {
 			return err
 		}
