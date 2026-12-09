@@ -12,7 +12,7 @@ import { FindingAttribution } from "./attribution";
 import {
   type DeliveryRequest, type Document, documentKey, type DraftSource, emptyReview, type Finding,
   type FindingDetail, jsonRequest, type Report, type ReportLanguage, type ReportPage, type Review, type Role,
-  type Selection, type Template,
+  type Selection, type Template, useDeliveryResource,
 } from "./data";
 import { Field, Section, selectStyle, TextField } from "./fields";
 
@@ -34,7 +34,6 @@ export function DraftForm({ request, created, canReadTraffic, source, cancel }: 
   const [query, setQuery] = useState("");
   const [search, setSearch] = useState("");
   const [before, setBefore] = useState<string[]>([]);
-  const [findings, setFindings] = useState<Finding[]>([]);
   const [selected, setSelected] = useState<Selection[]>(() => initial?.findings.map((finding) => ({
     id: finding.id,
     evidence: finding.evidence.map((entry) => entry.id),
@@ -52,9 +51,6 @@ export function DraftForm({ request, created, canReadTraffic, source, cancel }: 
   const [summary, setSummary] = useState(initial?.summary ?? "");
   const [language, setLanguage] = useState<ReportLanguage>(initial ? initial.language ?? "ko" : locale === "ko" ? "ko" : "en");
   const [busy, setBusy] = useState(false);
-  const [loading, setLoading] = useState(true);
-  const [failed, setFailed] = useState(false);
-  const [retry, setRetry] = useState(0);
   const editing = source?.action === "edit";
   const replaces = source?.action === "replace" ? source.id : source?.report.replaces_id;
   const unattributed = status === "unattributed";
@@ -62,16 +58,10 @@ export function DraftForm({ request, created, canReadTraffic, source, cancel }: 
     ? [...templates, originalTemplate] : templates;
 
   const cursor = before.at(-1);
-  useEffect(() => {
-    let active = true;
-    const params = new URLSearchParams({ status, q: search });
-    if (cursor) params.set("before", cursor);
-    request<Finding[]>("/findings?" + params.toString())
-      .then((rows) => { if (active) { setFailed(false); setFindings(rows); } })
-      .catch(() => { if (active) setFailed(true); })
-      .finally(() => { if (active) setLoading(false); });
-    return () => { active = false; };
-  }, [request, status, search, cursor, retry]);
+  const params = new URLSearchParams({ status, q: search });
+  if (cursor) params.set("before", cursor);
+  const { data: findings = [], failed, loading, reload: refreshList } =
+    useDeliveryResource<Finding[]>(request, "/findings?" + params.toString());
 
   useEffect(() => {
     let active = true;
@@ -89,11 +79,6 @@ export function DraftForm({ request, created, canReadTraffic, source, cancel }: 
     return () => { active = false; };
   }, [request, docSearch, t]);
 
-  function refreshList() {
-    setLoading(true);
-    setRetry((value) => value + 1);
-  }
-
   return <div className="grid gap-4 lg:grid-cols-2">
     <div className="grid content-start gap-4">
       <Section title={t("findings")}>
@@ -102,14 +87,13 @@ export function DraftForm({ request, created, canReadTraffic, source, cancel }: 
           setBefore([]);
           setSearch(query);
           setFocused("");
-          refreshList();
+          if (search === query && !cursor) refreshList();
         }}>
           <TextField label={t("search")} value={query} change={setQuery} />
           <Field label={t("status")}><select value={status} className={selectStyle} onChange={(event) => {
             setStatus(event.target.value);
             setBefore([]);
             setFocused("");
-            setLoading(true);
           }}>
             {statuses.map((value) => <option key={value} value={value}>{t("codes." + value)}</option>)}
             {canReadTraffic && <option value="unattributed">{t("unattributed")}</option>}
@@ -140,18 +124,17 @@ export function DraftForm({ request, created, canReadTraffic, source, cancel }: 
         <div className="flex flex-wrap gap-2">
           <Button variant="outline" disabled={!before.length || loading} onClick={() => {
             setBefore((value) => value.slice(0, -1));
-            setLoading(true);
           }}>{t("previous")}</Button>
           <Button variant="outline" disabled={findings.length !== 50 || loading} onClick={() => {
             const row = findings.at(-1);
-            if (row) { setBefore((value) => [...value, row.id]); setLoading(true); }
+            if (row) setBefore((value) => [...value, row.id]);
           }}>{t("next")}</Button>
         </div>
       </Section>
       {focused && unattributed && <FindingAttribution key={focused} id={focused} request={request}
         saved={() => { setFocused(""); refreshList(); }} />}
       {focused && !unattributed && <FindingReview key={focused} id={focused} request={request} canReadTraffic={canReadTraffic}
-        saved={() => setFindings((rows) => rows.map((row) => row.id === focused ? { ...row, reviewed: true } : row))}
+        saved={refreshList}
         selection={selected.find((value) => value.id === focused)}
         update={(selection) => setSelected((values) => values.map((value) => value.id === selection.id ? selection : value))} />}
     </div>
@@ -228,19 +211,13 @@ function FindingReview({ id, request, saved, selection, update, canReadTraffic }
 }) {
   const t = useTranslations("delivery");
   const [review, setReview] = useState<Review>(emptyReview);
-  const [detail, setDetail] = useState<FindingDetail>();
   const [busy, setBusy] = useState(false);
-  const [failed, setFailed] = useState(false);
-  const [retry, setRetry] = useState(0);
   const [binding, setBinding] = useState<string | null>(null);
+  const { data: detail, failed, reload } = useDeliveryResource<FindingDetail>(request, "/findings/" + id);
 
   useEffect(() => {
-    let active = true;
-    request<FindingDetail>("/findings/" + id).then((value) => {
-      if (active) { setDetail(value); setReview({ ...emptyReview, ...value.review }); setFailed(false); }
-    }).catch(() => { if (active) setFailed(true); });
-    return () => { active = false; };
-  }, [id, request, retry]);
+    if (detail) setReview({ ...emptyReview, ...detail.review });
+  }, [detail]);
 
   const fields = ["title", "impact", "remediation", "rationale", "vector", "evidence_note"] as const;
   const unavailableEvidence = detail && selection ? selection.evidence.filter((selectedId) =>
@@ -258,16 +235,14 @@ function FindingReview({ id, request, saved, selection, update, canReadTraffic }
   }
 
   return <Section title={t("review") + " #" + id}>
-    {!detail ? (failed ? <Button variant="outline" onClick={() => setRetry((value) => value + 1)}>{t("retry")}</Button> :
+    {!detail ? (failed ? <Button variant="outline" onClick={reload}>{t("retry")}</Button> :
       <p role="status">{t("loading")}</p>) :
       <form className="grid gap-3" onSubmit={async (event) => {
         event.preventDefault();
         setBusy(true);
         try {
           await request("/findings/" + id, jsonRequest("PUT", review));
-          const data = await request<FindingDetail>("/findings/" + id);
-          setDetail(data);
-          setReview({ ...emptyReview, ...data.review });
+          reload();
           saved();
           toast.success(t("saved"));
         } catch (error) {
@@ -289,7 +264,7 @@ function FindingReview({ id, request, saved, selection, update, canReadTraffic }
         {review.score !== undefined && <p className="text-sm">CVSS · {review.score.toFixed(1)}</p>}
         <Button type="submit" disabled={busy}>{t("saveReview")}</Button>
       </form>}
-    {detail && (selection || detail.evidence.length > 0) && <fieldset className="grid gap-2 rounded-md border p-2">
+    {detail && (selection !== undefined || detail.evidence.length > 0) && <fieldset className="grid gap-2 rounded-md border p-2">
       <legend className="text-sm font-medium">{t(selection ? "publishedEvidence" : "evidence")}</legend>
       {selection && <><p className="text-xs text-muted-foreground">{t("evidenceHelp")}</p>
       <label className="flex gap-2 text-sm">
@@ -333,23 +308,14 @@ export function ReportHistory({ request, role, selected, select, openDraft }: {
 }) {
   const t = useTranslations("delivery");
   const locale = useLocale();
-  const [rows, setRows] = useState<Report[]>();
-  const [failed, setFailed] = useState(false);
   const [version, setVersion] = useState(0);
   const [page, setPage] = useState(1);
-
-  useEffect(() => {
-    let active = true;
-    request<Report[]>("/reports?page=" + page)
-      .then((list) => { if (active) { setRows(list); setFailed(false); } })
-      .catch(() => { if (active) setFailed(true); });
-    return () => { active = false; };
-  }, [request, version, page]);
+  const { data: rows, failed, loading, reload } = useDeliveryResource<Report[]>(request, "/reports?page=" + page);
 
   return <div className="grid gap-4 lg:grid-cols-[minmax(16rem,1fr)_2fr]">
     <Section title={t("reports")}>
-      {failed ? <Button variant="outline" onClick={() => setVersion((value) => value + 1)}>{t("retry")}</Button> :
-        !rows ? <p role="status">{t("loading")}</p> : rows.length === 0 ? <p>{t("empty")}</p> :
+      {failed ? <Button variant="outline" onClick={reload}>{t("retry")}</Button> :
+        loading || !rows ? <p role="status">{t("loading")}</p> : rows.length === 0 ? <p>{t("empty")}</p> :
           rows.map((row) => <Button key={row.id} variant={selected === row.id ? "secondary" : "outline"}
             className="h-auto min-h-12 flex-col items-start whitespace-normal text-left" onClick={() => select(row.id)}>
             <span>{row.title}</span>
@@ -361,17 +327,15 @@ export function ReportHistory({ request, role, selected, select, openDraft }: {
             {(row.published_by ?? row.created_by) && <span className="break-all text-xs">{row.published_by ?? row.created_by}</span>}
           </Button>)}
       <div className="flex flex-wrap gap-2">
-        <Button variant="outline" disabled={!rows || page <= 1} onClick={() => {
-          setRows(undefined); setPage((value) => value - 1);
-        }}>{t("previous")}</Button>
-        <Button variant="outline" disabled={rows?.length !== 50} onClick={() => {
-          setRows(undefined); setPage((value) => value + 1);
-        }}>{t("next")}</Button>
+        <Button variant="outline" disabled={loading || !rows || page <= 1}
+          onClick={() => setPage((value) => value - 1)}>{t("previous")}</Button>
+        <Button variant="outline" disabled={loading || rows?.length !== 50}
+          onClick={() => setPage((value) => value + 1)}>{t("next")}</Button>
       </div>
     </Section>
     {selected && <ReportPreview key={selected + "/" + version} request={request} role={role} id={selected}
       stale={rows?.find((row) => row.id === selected)?.stale}
-      reload={() => setVersion((value) => value + 1)} select={select} openDraft={openDraft} />}
+      reload={() => { reload(); setVersion((value) => value + 1); }} select={select} openDraft={openDraft} />}
   </div>;
 }
 
@@ -380,21 +344,12 @@ function ReportPreview({ request, role, id, stale, reload, select, openDraft }: 
   select: (id: string) => void; openDraft: (source: DraftSource) => void;
 }) {
   const t = useTranslations("delivery");
-  const [data, setData] = useState<ReportPage>();
-  const [failed, setFailed] = useState(false);
   const [busy, setBusy] = useState(false);
   const [confirmed, setConfirmed] = useState(false);
   const [withdrawing, setWithdrawing] = useState(false);
   const [reason, setReason] = useState("");
-  const [retry, setRetry] = useState(0);
-  useEffect(() => {
-    let active = true;
-    request<ReportPage>("/reports/" + id).then((value) => {
-      if (active) { setData(value); setFailed(false); }
-    }).catch(() => { if (active) setFailed(true); });
-    return () => { active = false; };
-  }, [id, request, retry]);
-  if (failed) return <Button variant="outline" onClick={() => setRetry((value) => value + 1)}>{t("retry")}</Button>;
+  const { data, failed, reload: reloadPreview } = useDeliveryResource<ReportPage>(request, "/reports/" + id);
+  if (failed) return <Button variant="outline" onClick={reloadPreview}>{t("retry")}</Button>;
   if (!data) return <p role="status">{t("loading")}</p>;
   const { snapshot } = data;
   const report = data;
@@ -417,7 +372,7 @@ function ReportPreview({ request, role, id, stale, reload, select, openDraft }: 
   }
 
   return <Section title={snapshot.title}>
-    {stale && <p role="status" className="text-sm text-muted-foreground">{t("refreshDraftHelp")}</p>}
+    {stale && <p role="status" className="text-sm text-muted-foreground">{t(data.published_at ? "changed" : "refreshDraftHelp")}</p>}
     {data.withdrawn_at && <p className="text-sm">{t(data.replaced_by ? "superseded" : "withdrawn")}
       {data.withdrawal_reason ? " · " + data.withdrawal_reason : ""}</p>}
     {data.replaced_by && <Button type="button" variant="outline" onClick={() => select(data.replaced_by ?? "")}>{t("openReplacement")}</Button>}

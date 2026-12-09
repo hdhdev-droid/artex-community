@@ -1,28 +1,19 @@
 "use client";
 
 import { useLocale, useTranslations } from "next-intl";
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { toast } from "sonner";
 
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { copyText } from "@/lib/utils";
 
-import { type Audit, type DeliveryRequest, type Document, documentKey, jsonRequest, type Member, type Template } from "./data";
+import { type Audit, type DeliveryRequest, type Document, documentKey, jsonRequest, type Member, type Template, useDeliveryResource } from "./data";
 import { Field, Section, selectStyle, TextField } from "./fields";
 
 function useRows<T>(request: DeliveryRequest, path: string) {
-  const [rows, setRows] = useState<T[]>();
-  const [failed, setFailed] = useState(false);
-  const [revision, setRevision] = useState(0);
-  useEffect(() => {
-    let active = true;
-    request<T[]>(path).then((value) => {
-      if (active) { setRows(value); setFailed(false); }
-    }).catch(() => { if (active) setFailed(true); });
-    return () => { active = false; };
-  }, [request, path, revision]);
-  return { rows, failed, reload: () => setRevision((value) => value + 1) };
+  const { data: rows, failed, reload } = useDeliveryResource<T[]>(request, path);
+  return { rows, failed, reload };
 }
 
 export function Documents({ request }: { request: DeliveryRequest }) {

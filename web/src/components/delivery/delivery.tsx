@@ -84,7 +84,7 @@ export function DeliveryAdmin() {
           </form>}
       </Section>
     </div>}
-    {project && <DeliveryWorkspace key={project} request={projectCall} role="admin" canReadTraffic />}
+    {project && <DeliveryWorkspace key={project} request={projectCall} accessRole="admin" canReadTraffic />}
   </div>;
 }
 
@@ -105,7 +105,7 @@ export function DeliveryPortal() {
     </header>
     {session ? <>
       <p className="text-sm text-muted-foreground">{session.identity.project_name} · {session.identity.name} · {t(session.identity.role)}</p>
-      <DeliveryWorkspace key={session.identity.project} request={request} role={session.identity.role} />
+      <DeliveryWorkspace key={session.identity.project} request={request} accessRole={session.identity.role} />
     </> : <Section title={t("access")}>
       <form className="grid max-w-sm gap-3" onSubmit={async (event) => {
         event.preventDefault();
@@ -130,8 +130,8 @@ export function DeliveryPortal() {
 
 type Tab = "reports" | "draft" | "documents" | "templates" | "access";
 
-function DeliveryWorkspace({ request, role, canReadTraffic = false }: {
-  request: DeliveryRequest; role: Role; canReadTraffic?: boolean;
+function DeliveryWorkspace({ request, accessRole: role, canReadTraffic = false }: {
+  request: DeliveryRequest; accessRole: Role; canReadTraffic?: boolean;
 }) {
   const t = useTranslations("delivery");
   const [tab, setTab] = useState<Tab>("reports");

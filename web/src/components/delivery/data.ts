@@ -1,3 +1,5 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+
 export type Role = "admin" | "analyst" | "customer";
 export type ReportLanguage = "ko" | "en";
 export type Identity = { name: string; role: Role; project: string; project_name: string };
@@ -50,6 +52,38 @@ export type DraftSource = { id: string; report: ReportPage; action: "edit" | "re
 
 export type DeliveryRequest = <T>(path: string, init?: RequestInit, download?: boolean) => Promise<T>;
 
+export function useDeliveryResource<T>(request: DeliveryRequest, path: string) {
+  const [data, setData] = useState<T>();
+  const [failed, setFailed] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const pending = useRef<AbortController | null>(null);
+
+  const reload = useCallback(() => {
+    pending.current?.abort();
+    const controller = new AbortController();
+    pending.current = controller;
+    setLoading(true);
+    setFailed(false);
+    void request<T>(path, { signal: controller.signal })
+      .then((value) => {
+        if (!controller.signal.aborted) setData(value);
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setFailed(true);
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setLoading(false);
+      });
+  }, [request, path]);
+
+  useEffect(() => {
+    reload();
+    return () => pending.current?.abort();
+  }, [reload]);
+
+  return { data, failed, loading, reload };
+}
+
 export async function deliveryRequest<T>(base: string, token: string, path: string, init?: RequestInit, download = false) {
   const headers = new Headers(init?.headers);
   headers.set("Authorization", "Bearer " + token);
@@ -73,3 +107,4 @@ export function jsonRequest(method: string, body: unknown): RequestInit {
 export function documentKey(document: Pick<Document, "id" | "version">) {
   return document.id + "/" + document.version;
 }
+
